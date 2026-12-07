@@ -1,0 +1,77 @@
+name: Build SRK Merge APK
+
+on:
+  push:
+    branches: [main, master]
+    paths-ignore: ['README.md', 'docs/**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: golib/go.mod
+          cache-dependency-path: golib/go.sum
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Go engine (gomobile)
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          GOMOBILE_TARGETS="android/arm64,android/arm" ./scripts/build-go.sh
+
+      # SRK release key (same as the other SRK apps), decrypted with the SRK_SIGNING_PASSWORD secret.
+      - name: SRK signing key
+        env:
+          SRK_KEY_PASSWORD: ${{ secrets.SRK_SIGNING_PASSWORD }}
+        run: |
+          if [ -z "$SRK_KEY_PASSWORD" ]; then
+            echo "::error::Missing secret SRK_SIGNING_PASSWORD (repo Settings > Secrets and variables > Actions)"; exit 1
+          fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in signing/srk-release.keystore.enc \
+            -out "$RUNNER_TEMP/srk-release.p12" -pass env:SRK_KEY_PASSWORD
+          echo "ANDROID_KEYSTORE=$RUNNER_TEMP/srk-release.p12" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.SRK_SIGNING_PASSWORD }}
+          ANDROID_KEY_ALIAS: srk
+          ANDROID_KEY_PASSWORD: ${{ secrets.SRK_SIGNING_PASSWORD }}
+        run: ./gradlew --no-daemon assembleRelease
+
+      - name: Check the signing key
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --print-certs app/build/outputs/apk/release/app-release.apk | tee certs.txt
+          grep -qi "SHA-256 digest: 3b06e91fa88c9b4f9b767781029b132e563782ab6c099d85ce00b609124e4dab" certs.txt \
+            || { echo "::error::APK is not signed with the SRK release key"; exit 1; }
+          cp app/build/outputs/apk/release/app-release.apk SRK-Merge.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SRK-Merge-apk
+          path: SRK-Merge.apk
+
+      - name: Publish download (Releases)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: SRK Merge 1.0.${{ github.run_number }}
+          make_latest: true
+          body: |
+            Install SRK-Merge.apk on your Android phone (Android 8.0 or newer).
+            Uses Wi-Fi and mobile data at the same time. Based on net-merge for Android (MIT).
+          files: SRK-Merge.apk
