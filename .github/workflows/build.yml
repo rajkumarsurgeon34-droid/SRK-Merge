@@ -1,4 +1,5 @@
 name: Build SRK Merge APK
+# Signed with the shared SRK release key.
 
 on:
   push:
